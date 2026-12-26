@@ -4,17 +4,24 @@
  */
 package org.hibernate.query.sqm.internal;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.hibernate.LockOptions;
 import org.hibernate.query.spi.QueryInterpretationCache;
+import org.hibernate.query.spi.QueryParameterBinding;
+import org.hibernate.query.sqm.SqmBindableType;
 import org.hibernate.query.sqm.spi.InterpretationsKeySource;
 import org.hibernate.query.sqm.tree.SqmStatement;
+import org.hibernate.type.BasicType;
+import org.hibernate.type.BindableType;
 
+import static org.hibernate.query.sqm.internal.SqmUtil.getExpandedSize;
 
 /**
  * @author Steve Ebersole
@@ -22,21 +29,58 @@ import org.hibernate.query.sqm.tree.SqmStatement;
 public final class SqmInterpretationsKey implements QueryInterpretationCache.Key {
 
 	public static SqmInterpretationsKey createInterpretationsKey(InterpretationsKeySource keySource) {
-		if ( isCacheable ( keySource ) ) {
+		final var boundCollections = isCacheable( keySource ) ? boundCollections( keySource ) : null;
+		if ( boundCollections != null ) {
 			final Object query = keySource.getQueryStringCacheKey();
+			final int queryHashCode =
+					query instanceof SqmStatement<?> statement
+							? statement.cacheHashCode()
+							: query.hashCode();
 			return new SqmInterpretationsKey(
 					query,
 					keySource.unnamedParameterIndices(),
-					query instanceof SqmStatement<?> statement ? statement.cacheHashCode() : query.hashCode(),
+					31 * queryHashCode + boundCollections.hashCode(),
 					keySource.getResultType(),
 					keySource.getQueryOptions().getLockOptions(),
 					memoryEfficientDefensiveSetCopy( keySource.getLoadQueryInfluencers().getEnabledFetchProfileNames() ),
+					boundCollections,
 					keySource.getLoadQueryInfluencers().getTemporalIdentifier() != null
 			);
 		}
 		else {
 			return null;
 		}
+	}
+
+	@Nullable
+	private static List<BoundCollection> boundCollections(InterpretationsKeySource keySource) {
+		if ( !keySource.hasMultiValuedParameterBindingsChecker().getAsBoolean() ) {
+			return List.of();
+		}
+		final var factory = keySource.getLoadQueryInfluencers().getSessionFactory();
+		final List<BoundCollection> collections = new ArrayList<>();
+		keySource.getQueryParameterBindings().visitBindings( (parameter, binding) -> {
+			if ( parameter.allowsMultiValuedBinding() ) {
+				collections.add( isTranslatedBySizeAndType( binding )
+						? new BoundCollection( getExpandedSize( binding, factory ), binding.getBindType() )
+						: null );
+			}
+		} );
+		return collections.contains( null ) ? null : collections;
+	}
+
+	private static boolean isTranslatedBySizeAndType(QueryParameterBinding<?> binding) {
+		return binding.isMultiValued()
+			&& binding.getBindType() instanceof SqmBindableType<?> bindType
+			&& bindType.getSqmType() instanceof BasicType<?> basicType
+			&& !isCastToSizeOfValue( basicType );
+	}
+
+	private static boolean isCastToSizeOfValue(BasicType<?> basicType) {
+		return basicType.getJdbcType().isDecimal();
+	}
+
+	private record BoundCollection(int expandedSize, BindableType<?> type) {
 	}
 
 	private static Collection<String> memoryEfficientDefensiveSetCopy(final Set<String> set) {
@@ -67,14 +111,7 @@ public final class SqmInterpretationsKey implements QueryInterpretationCache.Key
 				// At the moment we cannot cache query plan if there is filter enabled.
 			&& !keySource.getLoadQueryInfluencers().hasEnabledFilters()
 				// At the moment we cannot cache query plan if it has an entity graph
-			&& keySource.getQueryOptions().getAppliedGraph().getSemantic() == null
-				// todo (6.0) : this one may be ok because of how I implemented multi-valued param handling
-				// - the expansion is done per-execution based on the "static" SQM
-				// - Note from Christian: The call to domainParameterXref.clearExpansions()
-				//   in ConcreteSqmSelectQueryPlan is a concurrency issue when cached
-				// - This could be solved by using a method-local clone of domainParameterXref
-				//   when multi-valued params exist
-			&& !keySource.hasMultiValuedParameterBindingsChecker().getAsBoolean();
+			&& keySource.getQueryOptions().getAppliedGraph().getSemantic() == null;
 	}
 
 	public static QueryInterpretationCache.Key generateNonSelectKey(InterpretationsKeySource keyDetails) {
@@ -90,6 +127,7 @@ public final class SqmInterpretationsKey implements QueryInterpretationCache.Key
 	private final Class<?> resultType;
 	private final LockOptions lockOptions;
 	private final Collection<String> enabledFetchProfiles;
+	private final List<BoundCollection> boundCollections;
 	private final boolean historical;
 	private final int hashCode;
 
@@ -100,6 +138,7 @@ public final class SqmInterpretationsKey implements QueryInterpretationCache.Key
 			Class<?> resultType,
 			LockOptions lockOptions,
 			Collection<String> enabledFetchProfiles,
+			List<BoundCollection> boundCollections,
 			boolean historical) {
 		this.historical = historical;
 		assert query.getClass() == String.class || query instanceof SqmStatement<?>;
@@ -109,6 +148,7 @@ public final class SqmInterpretationsKey implements QueryInterpretationCache.Key
 		this.resultType = resultType;
 		this.lockOptions = lockOptions;
 		this.enabledFetchProfiles = enabledFetchProfiles;
+		this.boundCollections = boundCollections;
 	}
 
 	@Override
@@ -121,6 +161,7 @@ public final class SqmInterpretationsKey implements QueryInterpretationCache.Key
 				// Since lock options might be mutable, we need a copy for the cache key
 				lockOptions.makeDefensiveCopy(),
 				enabledFetchProfiles,
+				boundCollections,
 				historical
 		);
 	}
@@ -146,6 +187,7 @@ public final class SqmInterpretationsKey implements QueryInterpretationCache.Key
 			&& Objects.equals( this.resultType, that.resultType )
 			&& Objects.equals( this.lockOptions, that.lockOptions )
 			&& Objects.equals( this.enabledFetchProfiles, that.enabledFetchProfiles )
+			&& this.boundCollections.equals( that.boundCollections )
 			&& this.historical == that.historical;
 	}
 

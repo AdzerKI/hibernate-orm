@@ -444,6 +444,7 @@ import static org.hibernate.query.sqm.BinaryArithmeticOperator.SUBTRACT;
 import static org.hibernate.query.sqm.UnaryArithmeticOperator.UNARY_MINUS;
 import static org.hibernate.query.sqm.internal.SqmMappingModelHelper.resolveExplicitTreatTarget;
 import static org.hibernate.query.sqm.internal.SqmMappingModelHelper.resolveMappingModelExpressible;
+import static org.hibernate.query.sqm.internal.SqmUtil.getExpandedSize;
 import static org.hibernate.query.sqm.internal.SqmUtil.isFkOptimizationAllowed;
 import static org.hibernate.query.sqm.mutation.internal.SqmInsertStrategyHelper.createRowNumberingExpression;
 import static org.hibernate.query.sqm.sql.AggregateColumnAssignmentHandler.forEntityDescriptor;
@@ -6344,23 +6345,41 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 	}
 
 	private SqlTuple expandParameter(SqmParameter<?> sqmParameter, QueryParameterBinding<?> domainParamBinding, QueryParameterImplementor<?> domainParam) {
-		final var bindValues = domainParamBinding.getBindValues();
-		final List<Expression> expressions = new ArrayList<>( bindValues.size() );
-		boolean first = true;
-		for ( Object bindValue : bindValues ) {
-			final SqmParameter<?> sqmParamToConsume;
-			// for each bind value create an "expansion"
-			if ( first ) {
-				sqmParamToConsume = sqmParameter;
-				first = false;
+		return new SqlTuple( expandToBoundValues( sqmParameter, domainParam, domainParamBinding ), null );
+	}
+
+	private List<Expression> expandToBoundValues(
+			SqmParameter<?> sqmParameter,
+			QueryParameterImplementor<?> domainParam,
+			QueryParameterBinding<?> domainParamBinding) {
+		final int boundSize = domainParamBinding.getBindValues().size();
+		domainParameterXref.registerExactSize( domainParam, boundSize );
+		final List<Expression> expressions = new ArrayList<>( boundSize );
+		for ( int i = 0; i < expandedSize( domainParamBinding ); i++ ) {
+			final var element = expandedElement( sqmParameter, domainParam, i );
+			if ( i < boundSize ) {
+				expressions.add( consumeSingleSqmParameter( element ) );
 			}
-			else {
-				sqmParamToConsume = sqmParameter.copy();
-				domainParameterXref.addExpansion( domainParam, sqmParameter, sqmParamToConsume );
-			}
-			expressions.add( consumeSingleSqmParameter( sqmParamToConsume ) );
 		}
-		return new SqlTuple( expressions, null );
+		return expressions;
+	}
+
+	private int expandedSize(QueryParameterBinding<?> domainParamBinding) {
+		return getExpandedSize( domainParamBinding, creationContext.getSessionFactory() );
+	}
+
+	private SqmParameter<?> expandedElement(
+			SqmParameter<?> sqmParameter,
+			QueryParameterImplementor<?> domainParam,
+			int position) {
+		if ( position == 0 ) {
+			return sqmParameter;
+		}
+		else {
+			final var expansion = sqmParameter.copy();
+			domainParameterXref.addExpansion( domainParam, sqmParameter, expansion );
+			return expansion;
+		}
 	}
 
 	protected Expression consumeSingleSqmParameter(SqmParameter<?> sqmParameter) {
@@ -8637,8 +8656,6 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 			SqmParameter<?> sqmParameter,
 			QueryParameterImplementor<?> domainParam,
 			QueryParameterBinding<?> domainParamBinding) {
-		final var iterator = domainParamBinding.getBindValues().iterator();
-
 		final var inListPredicate = new InListPredicate(
 				(Expression) sqmPredicate.getTestExpression().accept( this ),
 				sqmPredicate.isNegated(),
@@ -8647,7 +8664,7 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 
 		final var fromClauseIndex = fromClauseIndexStack.getCurrent();
 
-		if ( !iterator.hasNext() ) {
+		if ( domainParamBinding.getBindValues().isEmpty() ) {
 			final var expressible =
 					determineValueMapping( sqmPredicate.getTestExpression(), fromClauseIndex );
 			domainParamBinding.setType( (MappingModelExpressible) expressible );
@@ -8659,14 +8676,9 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 		);
 
 		try {
-			inListPredicate.addExpression( consumeSingleSqmParameter( sqmParameter ) );
-			iterator.next();
-			while ( iterator.hasNext() ) {
-				iterator.next();
-				// for each bind value create an "expansion"
-				final var sqmParamToConsume = sqmParameter.copy();
-				domainParameterXref.addExpansion( domainParam, sqmParameter, sqmParamToConsume );
-				inListPredicate.addExpression( consumeSingleSqmParameter( sqmParamToConsume ) );
+			for ( int i = 0; i < expandedSize( domainParamBinding ); i++ ) {
+				inListPredicate.addExpression(
+						consumeSingleSqmParameter( expandedElement( sqmParameter, domainParam, i ) ) );
 			}
 			return inListPredicate;
 		}
@@ -9332,27 +9344,7 @@ public abstract class BaseSqmToSqlAstConverter<T extends Statement> extends Base
 	public List<Expression> expandSelfRenderingFunctionMultiValueParameter(SqmParameter<?> sqmParameter) {
 		assert sqmParameter.allowMultiValuedBinding();
 		final var domainParam = domainParameterXref.getQueryParameter( sqmParameter );
-		final var domainParamBinding = domainParameterBindings.getBinding( domainParam );
-
-		final var bindValues = domainParamBinding.getBindValues();
-		final int bindValuesSize = bindValues.size();
-		final List<Expression> result = new ArrayList<>( bindValuesSize );
-
-		boolean first = true;
-		for ( int i = 0; i < bindValuesSize; i++ ) {
-			final SqmParameter<?> sqmParamToConsume;
-			// for each bind value create an "expansion"
-			if ( first ) {
-				sqmParamToConsume = sqmParameter;
-				first = false;
-			}
-			else {
-				sqmParamToConsume = sqmParameter.copy();
-				domainParameterXref.addExpansion( domainParam, sqmParameter, sqmParamToConsume );
-			}
-			result.add( consumeSingleSqmParameter( sqmParamToConsume ) );
-		}
-		return result;
+		return expandToBoundValues( sqmParameter, domainParam, domainParameterBindings.getBinding( domainParam ) );
 	}
 
 	private static JdbcMappingContainer highestPrecedence(JdbcMappingContainer type1, JdbcMappingContainer type2) {

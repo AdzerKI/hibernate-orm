@@ -8,6 +8,7 @@ import org.checkerframework.checker.nullness.qual.NonNull;
 import org.hibernate.query.internal.QueryParameterIdentifiedImpl;
 import org.hibernate.query.internal.QueryParameterNamedImpl;
 import org.hibernate.query.internal.QueryParameterPositionalImpl;
+import org.hibernate.query.spi.QueryParameterBindings;
 import org.hibernate.query.spi.QueryParameterImplementor;
 import org.hibernate.query.sqm.tree.SqmStatement;
 import org.hibernate.query.sqm.tree.expression.JpaCriteriaParameter;
@@ -53,6 +54,7 @@ public class DomainParameterXref {
 	private final IdentityHashMap<SqmParameter<?>, QueryParameterImplementor<?>> queryParamBySqmParam;
 
 	private Map<SqmParameter<?>,List<SqmParameter<?>>> expansions;
+	private Map<QueryParameterImplementor<?>, Integer> exactSizes;
 
 	private DomainParameterXref() {
 		sqmParamsByQueryParam = new LinkedHashMap<>( 0 );
@@ -118,6 +120,28 @@ public class DomainParameterXref {
 
 	public DomainParameterXref copy() {
 		return new DomainParameterXref( this );
+	}
+
+	public DomainParameterXref forTranslation() {
+		return hasParameters() ? copy() : EMPTY;
+	}
+
+	public void registerExactSize(QueryParameterImplementor<?> queryParameter, int size) {
+		if ( exactSizes == null ) {
+			exactSizes = new IdentityHashMap<>();
+		}
+		exactSizes.put( queryParameter, size );
+	}
+
+	public boolean matches(QueryParameterBindings bindings) {
+		if ( exactSizes != null ) {
+			for ( var entry : exactSizes.entrySet() ) {
+				if ( bindings.getBinding( entry.getKey() ).getBindValues().size() != entry.getValue() ) {
+					return false;
+				}
+			}
+		}
+		return true;
 	}
 
 	/**

@@ -4,7 +4,11 @@
  */
 package org.hibernate.query.sqm.spi;
 
+import org.hibernate.query.spi.QueryParameterBindings;
+
 // Used by Hibernate Reactive
 public interface InterpretationsKeySource extends CacheabilityInfluencers {
 	Class<?> getResultType();
+
+	QueryParameterBindings getQueryParameterBindings();
 }
